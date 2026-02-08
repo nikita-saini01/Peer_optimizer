@@ -77,4 +77,84 @@ router.get('/active', auth, async (req, res) => {
     }
 });
 
+const Message = require('../models/Message');
+const User = require('../models/User');
+
+// @route   POST api/groups/leave/:id
+// @desc    Leave an active group
+// @access  Private
+router.post('/leave/:id', auth, async (req, res) => {
+    try {
+        const group = await Group.findById(req.params.id);
+
+        if (!group || !group.isActive) {
+            return res.status(404).json({ msg: 'Group not found or inactive' });
+        }
+
+        // Remove user from members
+        group.members = group.members.filter(m => m.toString() !== req.user.id);
+
+        // If no members left or creator leaves, we might want to deactivate
+        if (group.members.length === 0 || group.creatorId.toString() === req.user.id) {
+            group.isActive = false;
+        }
+
+        await group.save();
+        res.json({ msg: 'Left group successfully', group });
+    } catch (err) {
+        console.error(err.message);
+        res.status(500).send('Server Error');
+    }
+});
+
+// @route   GET api/groups/messages/:groupId
+// @desc    Get messages for a group
+// @access  Private (Members Only)
+router.get('/messages/:groupId', auth, async (req, res) => {
+    try {
+        const group = await Group.findById(req.params.groupId);
+        if (!group || !group.isActive) return res.status(404).json({ msg: 'Group not found' });
+
+        if (!group.members.includes(req.user.id)) {
+            return res.status(403).json({ msg: 'Access denied. You are not a member of this group.' });
+        }
+
+        const messages = await Message.find({ groupId: req.params.groupId }).sort({ createdAt: 1 });
+        res.json(messages);
+    } catch (err) {
+        console.error(err.message);
+        res.status(500).send('Server Error');
+    }
+});
+
+// @route   POST api/groups/messages/:groupId
+// @desc    Send a message to a group
+// @access  Private (Members Only)
+router.post('/messages/:groupId', auth, async (req, res) => {
+    try {
+        const { content } = req.body;
+        const group = await Group.findById(req.params.groupId);
+        if (!group || !group.isActive) return res.status(404).json({ msg: 'Group not found' });
+
+        if (!group.members.includes(req.user.id)) {
+            return res.status(403).json({ msg: 'Cannot send message. You are not a member of this group.' });
+        }
+
+        const user = await User.findById(req.user.id);
+
+        const newMessage = new Message({
+            groupId: req.params.groupId,
+            senderId: req.user.id,
+            senderName: user.name,
+            content
+        });
+
+        await newMessage.save();
+        res.json(newMessage);
+    } catch (err) {
+        console.error(err.message);
+        res.status(500).send('Server Error');
+    }
+});
+
 module.exports = router;

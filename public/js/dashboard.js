@@ -99,6 +99,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
     let userInterests = [];
 
+    let currentUserId = null;
+    let currentChatGroupId = null;
+    let chatInterval = null;
+
     // --- Fetch User Profile ---
     async function fetchProfile() {
         try {
@@ -109,6 +113,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (!res.ok) throw new Error('Failed to fetch profile');
 
             const profile = await res.json();
+            currentUserId = profile.userId._id || profile.userId;
             const userName = profile.fullName || profile.userId.name;
             userInterests = profile.skills || [];
 
@@ -193,22 +198,97 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
+    // Helper to convert time "HH:MM" (24h) or "H:MM AM/PM" to minutes
+    function timeToMins(t) {
+        if (!t) return 0;
+        if (t.includes('AM') || t.includes('PM')) {
+            let [time, period] = t.split(' ');
+            let [h, m] = time.split(':').map(Number);
+            if (period === 'PM' && h !== 12) h += 12;
+            if (period === 'AM' && h === 12) h = 0;
+            return h * 60 + m;
+        }
+        const [h, m] = t.split(':').map(Number);
+        return h * 60 + m;
+    }
+
+    // Helper to convert minutes to "H:MM AM/PM"
+    function minsToTimeStr(mins) {
+        let h = Math.floor(mins / 60);
+        let m = mins % 60;
+        let period = h >= 12 ? 'PM' : 'AM';
+        let displayH = h % 12 || 12;
+        return `${displayH}:${m.toString().padStart(2, '0')} ${period}`;
+    }
+
     async function fetchMatches() {
         try {
-            const res = await fetch(`${API_URL}/match`, { headers: { 'x-auth-token': token } });
-            if (!res.ok) throw new Error('Failed to fetch matches');
-            const matches = await res.json();
+            // Fetch anonymized candidate pool
+            const res = await fetch(`${API_URL}/match/pool`, { headers: { 'x-auth-token': token } });
+            if (!res.ok) throw new Error('Failed to fetch match pool');
+            const pool = await res.json();
+
+            // Client-side computations
+            const matches = pool.map(candidate => {
+                // 1. Tag overlap (Local similarity scoring)
+                const commonInterests = userInterests.filter(skill => candidate.skills.includes(skill));
+
+                if (commonInterests.length === 0) return null;
+
+                // 2. Local time overlap calculation
+                let bestOverlap = null;
+                // Get my free slots from the global fullDaySchedule
+                const myFreeSlots = fullDaySchedule.filter(s => s.type === 'free');
+
+                for (const mySlot of myFreeSlots) {
+                    const myStart = timeToMins(mySlot.startTime);
+                    const myEnd = timeToMins(mySlot.endTime);
+
+                    for (const theirSlot of candidate.freeSlots) {
+                        const theirStart = timeToMins(theirSlot.start);
+                        const theirEnd = timeToMins(theirSlot.end);
+
+                        const startMax = Math.max(myStart, theirStart);
+                        const endMin = Math.min(myEnd, theirEnd);
+
+                        if (endMin > startMax) {
+                            const duration = endMin - startMax;
+                            if (duration >= 30) {
+                                if (!bestOverlap || duration > bestOverlap.duration) {
+                                    bestOverlap = {
+                                        start: minsToTimeStr(startMax),
+                                        end: minsToTimeStr(endMin),
+                                        duration: duration
+                                    };
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (!bestOverlap) return null;
+
+                return {
+                    name: candidate.name,
+                    commonInterests: commonInterests,
+                    commonFreeSlot: bestOverlap,
+                    score: commonInterests.length + (bestOverlap.duration / 60) // Simple local scoring heuristic
+                };
+            })
+                .filter(m => m !== null)
+                .sort((a, b) => b.score - a.score); // Ranking operations local to browser
+
             const container = document.getElementById('suggested-peers-container');
             if (container) {
                 container.innerHTML = matches.length === 0 ? '<p class="text-slate-500 col-span-full text-center">No matches found.</p>' : '';
-                matches.forEach(match => {
+                matches.slice(0, 6).forEach(match => { // Limit to top 6 for UI
                     const card = document.createElement('div');
                     card.className = 'bg-white rounded-xl p-5 border border-slate-100 shadow-sm hover:shadow-md transition-shadow group cursor-pointer';
                     card.innerHTML = `
                         <div class="flex justify-between items-start mb-2">
                             <div class="flex items-center gap-2">
                                 <h3 class="font-bold text-slate-800 text-sm">${match.name}</h3>
-                                <span class="bg-indigo-50 text-indigo-700 text-[10px] font-bold px-2 py-0.5 rounded">${match.commonInterests[0] || 'Peer'}</span>
+                                <span class="bg-indigo-50 text-indigo-700 text-[10px] font-bold px-2 py-0.5 rounded">${match.commonInterests[0]}</span>
                             </div>
                         </div>
                         <p class="text-xs text-slate-500 mb-3">Free: ${match.commonFreeSlot.start} - ${match.commonFreeSlot.end}</p>
@@ -216,7 +296,9 @@ document.addEventListener('DOMContentLoaded', () => {
                     container.appendChild(card);
                 });
             }
-        } catch (err) { console.error(err); }
+        } catch (err) {
+            console.error('Local Matchmaking Error:', err);
+        }
     }
 
     async function fetchPeersFreeNow() {
@@ -296,7 +378,11 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
         }
 
-        container.innerHTML = groups.map(group => `
+        container.innerHTML = groups.map(group => {
+            const isMember = group.members.includes(currentUserId);
+            const isCreator = group.creatorId === currentUserId || group.creatorId._id === currentUserId;
+
+            return `
             <div class="p-4 border border-slate-100 rounded-xl hover:shadow-md transition-shadow">
                 <div class="flex justify-between items-start mb-2">
                     <h3 class="font-semibold text-slate-800 text-sm">Group for ${group.interestTag}</h3>
@@ -312,12 +398,24 @@ document.addEventListener('DOMContentLoaded', () => {
                         <span class="bg-indigo-50 text-indigo-700 text-[10px] font-bold px-2 py-0.5 rounded">${group.interestTag}</span>
                         <span class="text-xs text-slate-500">${group.members.length} member(s)</span>
                     </div>
-                    <button onclick="joinGroup('${group._id}')" class="px-4 py-1.5 text-xs font-semibold text-indigo-600 border border-indigo-200 rounded-lg hover:bg-indigo-50 transition-colors">
-                        Join
-                    </button>
+                    <div class="flex gap-2">
+                        ${isMember ? `
+                            <button onclick="openChat('${group._id}', '${group.interestTag}')" class="px-3 py-1.5 text-xs font-semibold text-white bg-indigo-600 rounded-lg hover:bg-indigo-700 transition-colors">
+                                Chat
+                            </button>
+                            <button onclick="leaveGroup('${group._id}')" class="px-3 py-1.5 text-xs font-semibold text-rose-600 border border-rose-200 rounded-lg hover:bg-rose-50 transition-colors">
+                                Leave
+                            </button>
+                        ` : `
+                            <button onclick="joinGroup('${group._id}')" class="px-4 py-1.5 text-xs font-semibold text-indigo-600 border border-indigo-200 rounded-lg hover:bg-indigo-50 transition-colors">
+                                Join
+                            </button>
+                        `}
+                    </div>
                 </div>
             </div>
-        `).join('');
+        `;
+        }).join('');
     }
 
     window.joinGroup = async (groupId) => {
@@ -336,6 +434,112 @@ document.addEventListener('DOMContentLoaded', () => {
             console.error(err);
         }
     };
+
+    window.leaveGroup = async (groupId) => {
+        if (!confirm('Are you sure you want to leave this group?')) return;
+        try {
+            const res = await fetch(`${API_URL}/groups/leave/${groupId}`, {
+                method: 'POST',
+                headers: { 'x-auth-token': token }
+            });
+            const data = await res.json();
+            if (!res.ok) alert(data.msg || 'Failed to leave');
+            else {
+                alert('Left group successfully');
+                fetchActiveGroups();
+            }
+        } catch (err) {
+            console.error(err);
+        }
+    };
+
+    // --- Chat Logic ---
+    const chatModal = document.getElementById('group-chat-modal');
+    const closeChatBtn = document.getElementById('close-chat-modal');
+    const chatForm = document.getElementById('chat-send-form');
+    const chatInput = document.getElementById('chat-message-input');
+    const messagesContainer = document.getElementById('chat-messages-container');
+
+    window.openChat = (groupId, groupName) => {
+        currentChatGroupId = groupId;
+        document.getElementById('chat-group-name').textContent = `Chat: ${groupName}`;
+        chatModal.classList.remove('hidden');
+        fetchMessages();
+        // Start polling
+        chatInterval = setInterval(fetchMessages, 3000);
+    };
+
+    function closeChat() {
+        chatModal.classList.add('hidden');
+        currentChatGroupId = null;
+        if (chatInterval) clearInterval(chatInterval);
+        messagesContainer.innerHTML = '<div class="text-center py-10"><div class="animate-spin rounded-full h-8 w-8 border-b-2 border-indigo-600 mx-auto"></div></div>';
+    }
+
+    if (closeChatBtn) closeChatBtn.onclick = closeChat;
+
+    async function fetchMessages() {
+        if (!currentChatGroupId) return;
+        try {
+            const res = await fetch(`${API_URL}/groups/messages/${currentChatGroupId}`, {
+                headers: { 'x-auth-token': token }
+            });
+            if (!res.ok) return;
+            const messages = await res.json();
+            renderMessages(messages);
+        } catch (err) {
+            console.error('Fetch Messages Error:', err);
+        }
+    }
+
+    function renderMessages(messages) {
+        if (!messagesContainer) return;
+        const isAtBottom = messagesContainer.scrollHeight - messagesContainer.scrollTop <= messagesContainer.clientHeight + 100;
+
+        messagesContainer.innerHTML = messages.map(msg => {
+            const isMe = msg.senderId === currentUserId;
+            return `
+                <div class="flex ${isMe ? 'justify-end' : 'justify-start'}">
+                    <div class="max-w-[80%] ${isMe ? 'bg-indigo-600 text-white rounded-l-xl rounded-tr-xl' : 'bg-white text-slate-800 rounded-r-xl rounded-tl-xl border border-slate-100'} p-3 shadow-sm">
+                        ${!isMe ? `<p class="text-[10px] font-bold text-indigo-600 mb-1 uppercase tracking-tight">${msg.senderName}</p>` : ''}
+                        <p class="text-sm">${msg.content}</p>
+                        <p class="text-[9px] ${isMe ? 'text-indigo-100' : 'text-slate-400'} text-right mt-1">
+                            ${new Date(msg.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                        </p>
+                    </div>
+                </div>
+            `;
+        }).join('');
+
+        if (isAtBottom) {
+            messagesContainer.scrollTop = messagesContainer.scrollHeight;
+        }
+    }
+
+    if (chatForm) {
+        chatForm.onsubmit = async (e) => {
+            e.preventDefault();
+            const content = chatInput.value.trim();
+            if (!content || !currentChatGroupId) return;
+
+            try {
+                const res = await fetch(`${API_URL}/groups/messages/${currentChatGroupId}`, {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'x-auth-token': token
+                    },
+                    body: JSON.stringify({ content })
+                });
+                if (res.ok) {
+                    chatInput.value = '';
+                    fetchMessages();
+                }
+            } catch (err) {
+                console.error('Send Message Error:', err);
+            }
+        };
+    }
 
     // Modal Handlers
     const modal = document.getElementById('create-group-modal');

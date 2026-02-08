@@ -229,4 +229,48 @@ router.get('/free-now', auth, async (req, res) => {
     }
 });
 
+// @route   GET api/match/pool
+// @desc    Get anonymized candidate pool for client-side matching
+// @access  Private
+router.get('/pool', auth, async (req, res) => {
+    try {
+        const userProfile = await Profile.findOne({ userId: req.user.id });
+        if (!userProfile) return res.status(400).json({ msg: 'Profile not found' });
+
+        const { batch, subBatch, userId } = userProfile;
+        const day = req.query.day || 'MON';
+
+        // Find all students in the same batch but different sub-batches
+        const candidates = await Profile.find({
+            batch: batch,
+            subBatch: { $ne: subBatch },
+            userId: { $ne: userId }
+        }).populate('userId', ['name']);
+
+        const pool = [];
+
+        for (const candidate of candidates) {
+            const busySlots = await Timetable.find({
+                batch: candidate.batch,
+                subBatch: candidate.subBatch,
+                day: day
+            });
+
+            const freeSlots = calculateFreeSlots(busySlots);
+
+            pool.push({
+                userId: candidate.userId._id,
+                name: candidate.userId.name,
+                skills: candidate.skills || [],
+                freeSlots: freeSlots
+            });
+        }
+
+        res.json(pool);
+    } catch (err) {
+        console.error(err.message);
+        res.status(500).send('Server Error');
+    }
+});
+
 module.exports = router;
